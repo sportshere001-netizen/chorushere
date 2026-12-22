@@ -1,0 +1,19 @@
+<key>NSLocalNetworkUsageDescription</key>
+	<string>ChorusHere uses your local Wi-Fi network to discover and synchronize nearby speakers 100% offline with zero internet.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_chorushere._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>ChorusHere uses your camera strictly offline to scan the Host room QR code.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ChorusHere uses your microphone only when you ask to speak over the room intercom.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>

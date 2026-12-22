@@ -1,0 +1,9 @@
+<key>NSLocalNetworkUsageDescription</key>
+	<string>ChorusHere uses your local Wi-Fi network to discover and synchronize nearby speakers 100% offline with zero internet.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ChorusHere uses your microphone only when you request to speak on the room intercom.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
