@@ -9,10 +9,29 @@ class PlaylistTrack {
 
 enum StereoMode { stereo, leftOnly, rightOnly }
 
+class PendingJoinRequest {
+  final String id;
+  final String name;
+  final String platform;
+  final String remoteIp;
+  final String outputName;
+  final DateTime requestedAt;
+
+  PendingJoinRequest({
+    required this.id,
+    required this.name,
+    required this.platform,
+    required this.remoteIp,
+    required this.outputName,
+    required this.requestedAt,
+  });
+}
+
 class ConnectedPeer {
   final String id;
   final String name;
   final String platform;
+  final String remoteIp;
   int batteryLevel;
   bool isCharging;
   bool canRelay;
@@ -21,12 +40,11 @@ class ConnectedPeer {
   bool micRequested;
   bool micAllowed;
 
-  // Dynamic Audio Output & Host Master Controls
   String outputName;
-  String outputType; // bluetooth, wearable, theater, wired, builtin
+  String outputType;
   int hardwareLatencyMs;
-  int hostTrimMs; // Extra manual fine-tune assigned by Host (-200..+300)
-  double hostVolume; // Individual device volume controlled by Host (0.0..1.0)
+  int hostTrimMs;
+  double hostVolume;
   bool hostMuted;
   StereoMode hostStereoMode;
 
@@ -34,6 +52,7 @@ class ConnectedPeer {
     required this.id,
     required this.name,
     required this.platform,
+    this.remoteIp = '',
     this.batteryLevel = 100,
     this.isCharging = false,
     this.canRelay = false,
@@ -66,6 +85,7 @@ class ConnectedPeer {
         'id': id,
         'name': name,
         'platform': platform,
+        'remoteIp': remoteIp,
         'batteryLevel': batteryLevel,
         'isCharging': isCharging,
         'canRelay': canRelay,
@@ -86,6 +106,7 @@ class ConnectedPeer {
         id: json['id'] ?? '',
         name: json['name'] ?? 'Speaker',
         platform: json['platform'] ?? 'DEVICE',
+        remoteIp: json['remoteIp'] ?? '',
         batteryLevel: json['batteryLevel'] ?? 100,
         isCharging: json['isCharging'] ?? false,
         canRelay: json['canRelay'] ?? false,
@@ -104,52 +125,58 @@ class ConnectedPeer {
       );
 }
 
+/// Zero-secret UDP discovery record (never carries PIN, QR secret, or Wi-Fi password).
 class DiscoveredRoom {
   final String hostId;
+  final String roomId;
   final String hostName;
   final String ip;
   final int port;
-  final String pin;
   final int peerCount;
-  final String? wifiSsid;
-  final String? wifiPass;
+  final int maxPeers;
+  final bool requireApproval;
   final DateTime lastSeen;
 
   DiscoveredRoom({
     required this.hostId,
+    required this.roomId,
     required this.hostName,
     required this.ip,
     required this.port,
-    required this.pin,
     required this.peerCount,
-    this.wifiSsid,
-    this.wifiPass,
+    this.maxPeers = 100,
+    this.requireApproval = true,
     required this.lastSeen,
   });
 }
 
+/// High-entropy QR payload displayed physically on the Host screen only.
 class QrRoomPayload {
+  final String roomId;
   final String hostName;
   final String ip;
   final int port;
-  final String pin;
+  final String secret;
   final String? wifiSsid;
   final String? wifiPass;
 
   QrRoomPayload({
+    required this.roomId,
     required this.hostName,
     required this.ip,
     required this.port,
-    required this.pin,
+    required this.secret,
     this.wifiSsid,
     this.wifiPass,
   });
 
   String encode() {
     final params = <String, String>{
+      'v': '2',
+      'rid': roomId,
       'ip': ip,
       'port': '$port',
-      'pin': pin,
+      'sec': secret,
       'host': hostName,
     };
     if (wifiSsid != null && wifiSsid!.isNotEmpty) {
@@ -167,15 +194,17 @@ class QrRoomPayload {
       try {
         final uri = Uri.parse(trimmed);
         final ip = uri.queryParameters['ip'];
-        final pin = uri.queryParameters['pin'];
+        final sec = uri.queryParameters['sec'];
+        final rid = uri.queryParameters['rid'] ?? '';
         final port = int.tryParse(uri.queryParameters['port'] ?? '8765') ?? 8765;
         final host = uri.queryParameters['host'] ?? 'Room';
-        if (ip != null && ip.isNotEmpty && pin != null && pin.isNotEmpty) {
+        if (ip != null && ip.isNotEmpty && sec != null && sec.length >= 16) {
           return QrRoomPayload(
+            roomId: rid,
             hostName: host,
             ip: ip,
             port: port,
-            pin: pin,
+            secret: sec,
             wifiSsid: uri.queryParameters['ssid'],
             wifiPass: uri.queryParameters['pass'],
           );
@@ -186,11 +215,14 @@ class QrRoomPayload {
     try {
       final map = jsonDecode(trimmed) as Map<String, dynamic>;
       if (map['app'] != 'ChorusHere') return null;
+      final sec = (map['sec'] ?? '').toString();
+      if (sec.length < 16) return null;
       return QrRoomPayload(
-        hostName: map['host'] ?? 'Room',
+        roomId: (map['rid'] ?? '').toString(),
+        hostName: (map['host'] ?? 'Room').toString(),
         ip: map['ip'] as String,
         port: map['port'] as int,
-        pin: map['pin'] as String,
+        secret: sec,
         wifiSsid: map['ssid'] as String?,
         wifiPass: map['pass'] as String?,
       );

@@ -5,93 +5,90 @@ class GuideScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
       children: [
-        _guideCard(
-          icon: Icons.wifi_tethering_rounded,
-          title: 'Step 1: Zero-Internet Auto-Connect (No Disconnections)',
-          steps: const [
-            'On an Android Host phone, open Host Control and tap "Create 1-Tap Offline Room Hotspot" (or use your home Wi-Fi router).',
-            'On every Guest Android phone, tap "Scan Host QR". ChorusHere automatically connects to the Host Wi-Fi Hotspot AND joins the room in one step.',
-            'Built-in Offline Wi-Fi Lock keeps Android connected even when there is zero internet, so your phone will not switch back to mobile data.',
-          ],
+        _card(
+          cs,
+          icon: Icons.looks_one_rounded,
+          title: '1. Connect Devices to the Same Network',
+          body:
+              'Connect your Android phones and Windows PC to the same Wi-Fi router or Mobile Hotspot. '
+              'If no Wi-Fi router is nearby, tap "Create 1-Tap Local Hotspot Room" on Android (keep Wi-Fi and Location ON) '
+              'or use the "Open Hotspot Settings" button on Android or Windows.',
         ),
-        const SizedBox(height: 14),
-        _guideCard(
+        _card(
+          cs,
+          icon: Icons.looks_two_rounded,
+          title: '2. Join With QR Code or 6-Digit PIN',
+          body:
+              'Start a room in Host Studio, then tap QR / PIN. Guests can scan the QR code for an instant encrypted X25519 + ChaCha20-Poly1305 connection, '
+              'or tap the discovered room name and enter the 6-digit PIN (Host taps Admit).',
+        ),
+        _card(
+          cs,
+          icon: Icons.graphic_eq_rounded,
+          title: '3. Align Bluetooth Soundbars & Home Theaters',
+          body:
+              'Wireless codecs and soundbar processors add 150-300 ms of delay that varies by brand. '
+              'Tap "Test Sync Click" on the Host, tap a device in Connected Devices to adjust Sync Trim until clicks align, '
+              'then tap "Save Sync Trim" so ChorusHere remembers that speaker automatically.',
+        ),
+        _card(
+          cs,
           icon: Icons.cast_connected_rounded,
-          title: 'Step 2: Play Local Songs OR Any App (YouTube, Spotify, Browser)',
-          steps: const [
-            'Best for 50–100 devices: Tap "Add Songs" to select multiple local audio files. ChorusHere caches songs via healthy Relay devices so all 100 speakers play locally in exact sync with zero router overload.',
-            'For YouTube, Spotify, Chrome, or Games: Tap "Broadcast All Device Audio", minimize ChorusHere, and use your phone or Windows PC normally while all connected devices play in sync.',
-          ],
+          title: '4. Cast Audio & Live Intercom Limits',
+          body:
+              'Local playlist files provide the tightest synchronization across all speakers including the Host. '
+              'During third-party Cast Audio, all connected guest devices sync dynamically, while OS rules prevent delaying the Host\'s own speaker '
+              '(lower Host volume if echoing). On Android, DRM-protected apps may block audio capture. '
+              'For Intercom, microphones open only when that device\'s own user taps Speak and always show a red LIVE banner.',
         ),
-        const SizedBox(height: 14),
-        _guideCard(
-          icon: Icons.bluetooth_audio_rounded,
-          title: 'Step 3: Automatic Bluetooth Soundbar & Wearable Sync',
-          steps: const [
-            'Pair any Bluetooth soundbar, speaker, earbuds, or smartwatch to any participating phone or laptop.',
-            'ChorusHere immediately detects the Bluetooth device, notifies the Host screen, and dynamically aligns the entire room automatically.',
-            'If a particular soundbar has a unique delay, the Host can nudge that single device\'s Sync slider right from the Connected Devices panel.',
-          ],
-        ),
-        const SizedBox(height: 14),
-        _guideCard(
-          icon: Icons.tune_rounded,
-          title: 'Step 4: Total Host Master Control',
-          steps: const [
-            'Use Master Volume, Mute All, and STOP ALL on the Host screen to command every connected speaker immediately.',
-            'Under Connected Devices, control any individual speaker\'s volume, mute state, Left/Right stereo channel, mic permission, or disconnect it.',
-          ],
-        ),
-        const SizedBox(height: 14),
-        _guideCard(
-          icon: Icons.health_and_safety_outlined,
-          title: 'Step 5: Privacy, Consent & Battery Safety',
-          steps: const [
-            'Every device resource (Wi-Fi, Hotspot, System Audio, Bluetooth status, Camera, Mic) explains What, Why, and Where before requesting permission.',
-            'Safe 85% Speaker Cap protects ears and phone speakers; devices below 25% battery automatically switch to Eco-Listener Mode.',
-          ],
+        _card(
+          cs,
+          icon: Icons.shield_outlined,
+          title: '5. Privacy, Permissions & Honest Scope',
+          body:
+              'ChorusHere runs over your local network with zero external analytics or cloud servers. '
+              'Android requires the INTERNET permission for local Wi-Fi sockets; Windows MSIX declares privateNetworkClientServer only. '
+              'The optional 85% volume cap limits software gain spikes and is not a calibrated decibel safety guarantee.',
         ),
       ],
     );
   }
 
-  Widget _guideCard({
+  Widget _card(
+    ColorScheme cs, {
     required IconData icon,
     required String title,
-    required List<String> steps,
+    required String body,
   }) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(icon, size: 24),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            ...steps.asMap().entries.map(
-              (e) => Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Row(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CircleAvatar(
+                backgroundColor: cs.primary.withValues(alpha: 0.14),
+                child: Icon(icon, color: cs.primary, size: 22),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('${e.key + 1}. ', style: const TextStyle(fontWeight: FontWeight.w700)),
-                    Expanded(child: Text(e.value, style: const TextStyle(height: 1.4))),
+                    Text(title, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 6),
+                    Text(body, style: const TextStyle(fontSize: 13.5, height: 1.42)),
                   ],
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

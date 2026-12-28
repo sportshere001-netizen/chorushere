@@ -1,7 +1,7 @@
 name: chorushere
-description: ChorusHere — Offline multi-device synchronized speaker, mixer & intercom by Netizen Here Lab.
+description: ChorusHere — Local-network encrypted multi-device synchronized speaker & intercom by Netizen Here Lab.
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.4.0+5
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -9,6 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  cryptography: ^2.7.0
   media_kit: ^1.2.6
   media_kit_libs_audio: any
   record: ^6.2.1
@@ -42,6 +43,6 @@ msix_config:
   display_name: ChorusHere by Netizen Here Lab
   publisher_display_name: Netizen Here Lab
   identity_name: NetizenHereLab.ChorusHere
-  msix_version: 1.0.0.0
+  msix_version: 1.4.0.0
   logo_path: assets/logo.png
-  capabilities: internetClient, internetClientServer, privateNetworkClientServer, microphone, webcam
+  capabilities: privateNetworkClientServer, microphone, webcam

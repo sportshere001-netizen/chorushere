@@ -1,21 +1,70 @@
-name: ChorusHere Multi-Platform Build & Release
+name: ChorusHere Security Gate & All-OS Release
 
 on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build_android:
-    name: Build Android APK
+  security_scan:
+    name: Security Gate (Gitleaks, Trivy, Semgrep & Dart Tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy Dependency & Secret Vulnerability Scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Semgrep CI & Secrets SAST Scan
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" semgrep/semgrep \
+            semgrep scan --config p/github-actions --config p/secrets \
+            --severity ERROR --metrics=off --error \
+            --exclude build --exclude .dart_tool /src
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  build_android:
+    name: Build Android APK
+    needs: [security_scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -24,40 +73,45 @@ jobs:
           channel: 'stable'
           cache: true
       - run: flutter pub get
-      - run: flutter analyze
-      - run: flutter test
       - run: flutter build apk --release
-      - name: Rename Android APK
+      - name: Package Android APK
         run: cp build/app/outputs/flutter-apk/app-release.apk ChorusHere-Android.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ChorusHere-Android
           path: ChorusHere-Android.apk
 
   build_windows:
-    name: Build Windows Desktop
+    name: Build Windows x64 ZIP
+    needs: [security_scan]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
           cache: true
       - run: flutter pub get
       - run: flutter build windows --release
-      - name: Package Windows Zip
+      - name: Package Windows ZIP
         shell: pwsh
-        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath ChorusHere-Windows-x64.zip
-      - uses: actions/upload-artifact@v4
+        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath ChorusHere-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v7
         with:
           name: ChorusHere-Windows
           path: ChorusHere-Windows-x64.zip
 
   build_linux:
-    name: Build Linux Desktop
+    name: Build Linux x64 Archive (Experimental)
+    needs: [security_scan]
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Linux GTK & libmpv build dependencies
         run: |
           sudo apt-get update -y
@@ -70,36 +124,44 @@ jobs:
       - run: flutter build linux --release
       - name: Package Linux Tarball
         run: tar -czvf ChorusHere-Linux-x64.tar.gz -C build/linux/x64/release/bundle .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ChorusHere-Linux
           path: ChorusHere-Linux-x64.tar.gz
 
   build_macos:
-    name: Build macOS Desktop
+    name: Build macOS App ZIP (Experimental)
+    needs: [security_scan]
+    continue-on-error: true
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
           cache: true
       - run: flutter pub get
       - run: flutter build macos --release
-      - name: Package macOS App Zip
+      - name: Package macOS App ZIP
         run: |
           cd build/macos/Build/Products/Release
           zip -r "$GITHUB_WORKSPACE/ChorusHere-macOS.zip" chorushere.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ChorusHere-macOS
           path: ChorusHere-macOS.zip
 
   build_ios:
-    name: Build iOS (Unsigned Open-Source Package)
+    name: Build iOS Unsigned IPA (Experimental)
+    needs: [security_scan]
+    continue-on-error: true
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
@@ -111,22 +173,34 @@ jobs:
           mkdir -p Payload
           cp -r build/ios/iphoneos/Runner.app Payload/
           zip -r ChorusHere-iOS-Unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ChorusHere-iOS
           path: ChorusHere-iOS-Unsigned.ipa
 
   publish_release:
-    name: Publish All 5 Platforms to GitHub Releases
-    needs: [build_android, build_windows, build_linux, build_macos, build_ios]
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Generate SHA256 Checksums & Publish All-OS Release
+    needs: [security_scan, build_android, build_windows, build_linux, build_macos, build_ios]
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.security_scan.result == 'success' &&
+      needs.build_android.result == 'success' &&
+      needs.build_windows.result == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-assets/*

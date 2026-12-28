@@ -5,6 +5,7 @@ import 'screens/guide_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/mixer_screen.dart';
 import 'screens/settings_screen.dart';
+import 'services/app_logger.dart';
 import 'services/client_engine.dart';
 import 'services/host_engine.dart';
 import 'services/native_bridge.dart';
@@ -16,11 +17,12 @@ import 'widgets/consent_widgets.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Global crash shield so platform hiccups never crash the app on older phones
   FlutterError.onError = (FlutterErrorDetails details) {
+    AppLogger.error('FLUTTER', details.exceptionAsString());
     FlutterError.presentError(details);
   };
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    AppLogger.error('RUNTIME', 'Unhandled platform error', error);
     return true;
   };
 
@@ -114,7 +116,7 @@ class _MainNavigationShellState extends State<_MainNavigationShell> {
       HomeScreen(host: widget.host, client: widget.client, prefs: widget.prefs),
       MixerScreen(client: widget.client),
       const GuideScreen(),
-      SettingsScreen(prefs: widget.prefs, client: widget.client),
+      SettingsScreen(prefs: widget.prefs, client: widget.client, host: widget.host),
     ];
 
     const titles = ['ChorusHere', 'Audio Mixer', 'User Guide', 'Settings'];

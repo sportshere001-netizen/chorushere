@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -32,6 +33,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool isHostTab = false;
   bool showManualEntry = false;
   bool _isAddingSongs = false;
+  bool _isPairingWifi = false;
   late final TextEditingController _roomCtrl;
   final TextEditingController _ipCtrl = TextEditingController();
   final TextEditingController _pinCtrl = TextEditingController();
@@ -61,13 +63,14 @@ class _HomeScreenState extends State<HomeScreen> {
     if (payload == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Not a valid ChorusHere room QR code.')),
+          const SnackBar(content: Text('That QR code is not a valid ChorusHere room.')),
         );
       }
       return;
     }
 
     setState(() => isHostTab = false);
+    int handshakeRetries = 2;
 
     if (Platform.isAndroid &&
         payload.wifiSsid != null &&
@@ -77,19 +80,44 @@ class _HomeScreenState extends State<HomeScreen> {
         context: context,
         consentKey: 'auto_join_wifi_${payload.wifiSsid}',
         icon: Icons.wifi_lock_rounded,
-        title: 'Auto-Connect to Offline Room Wi-Fi',
-        whatWeNeed: 'Switch Wi-Fi to "${payload.wifiSsid}" and keep offline lock enabled.',
+        title: 'Connect to Room Hotspot Wi-Fi',
+        whatWeNeed: 'Join "${payload.wifiSsid}" and pin local offline routing.',
         whyWeNeedIt:
-            'Joins the Host hotspot automatically with no manual settings and prevents Android from dropping back to mobile data.',
-        whereDataGoes: 'Direct local link to the Host only. Zero internet traffic.',
+            'Connects directly to the Host hotspot without manual Wi-Fi settings. Tap "Connect" when Android asks.',
+        whereDataGoes: 'Direct local Wi-Fi link to the Host only. No internet traffic.',
       );
       if (allowWifi) {
-        await NativeBridge.connectToWifi(payload.wifiSsid!, payload.wifiPass ?? '');
-        await Future.delayed(const Duration(milliseconds: 800));
+        setState(() => _isPairingWifi = true);
+        final wifiRes = await NativeBridge.connectToWifiDetailed(
+          payload.wifiSsid!,
+          payload.wifiPass ?? '',
+        );
+        if (mounted) setState(() => _isPairingWifi = false);
+        if (!wifiRes.ok) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                duration: const Duration(seconds: 7),
+                content: Text(
+                  wifiRes.error ?? 'Join Wi-Fi "${payload.wifiSsid}" manually, then scan QR again.',
+                ),
+              ),
+            );
+          }
+          return;
+        }
+        await Future.delayed(const Duration(milliseconds: 1200));
+        handshakeRetries = 5;
       }
     }
 
-    await widget.client.connect(ip: payload.ip, port: payload.port, pin: payload.pin);
+    await widget.client.connect(
+      ip: payload.ip,
+      port: payload.port,
+      credential: payload.secret,
+      authMode: 'qr',
+      maxRetries: handshakeRetries,
+    );
   }
 
   @override
@@ -107,14 +135,14 @@ class _HomeScreenState extends State<HomeScreen> {
       consentKey: createOfflineHotspot ? 'offline_hotspot_host' : 'local_network_host',
       icon: createOfflineHotspot ? Icons.wifi_tethering_rounded : Icons.podcasts_rounded,
       title: createOfflineHotspot
-          ? 'Create 1-Tap Offline Room Hotspot'
-          : 'Host Room on Current Wi-Fi',
+          ? 'Create Local Room Hotspot'
+          : 'Start Encrypted Room on Wi-Fi',
       whatWeNeed: createOfflineHotspot
-          ? 'Local Wi-Fi Hotspot, Nearby Devices, and Speaker Volume Sync access.'
-          : 'Local Wi-Fi hosting, Bluetooth output detection, and Speaker Volume Sync access.',
+          ? 'Android Location, Nearby Wi-Fi Devices, and Local Hotspot permissions.'
+          : 'Local Wi-Fi hosting, Bluetooth output detection, and Volume Sync permissions.',
       whyWeNeedIt:
-          'Allows nearby phones, PCs, and speakers to stay locked in exact audio and volume sync 100% offline.',
-      whereDataGoes: '100% private local network. Zero internet or cloud servers.',
+          'Allows nearby phones and PCs to connect over an encrypted local network with no cloud servers.',
+      whereDataGoes: 'Private local network only. Zero internet or external servers.',
       osPermission: Platform.isAndroid
           ? (createOfflineHotspot ? Permission.locationWhenInUse : Permission.nearbyWifiDevices)
           : null,
@@ -122,8 +150,11 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!ok) return;
 
     if (Platform.isAndroid) {
-      await Permission.nearbyWifiDevices.request();
-      await Permission.bluetoothConnect.request();
+      await [
+        Permission.nearbyWifiDevices,
+        Permission.bluetoothConnect,
+        if (createOfflineHotspot) Permission.locationWhenInUse,
+      ].request();
     }
 
     final started = createOfflineHotspot
@@ -135,12 +166,98 @@ class _HomeScreenState extends State<HomeScreen> {
     await widget.client.connect(
       ip: '127.0.0.1',
       port: HostEngine.wsHttpPort,
-      pin: widget.host.sessionPin,
+      credential: widget.host.qrSecret,
+      authMode: 'qr',
       isHostSelf: true,
+      maxRetries: 3,
     );
   }
 
-  /// Crash-proof, low-RAM streamed audio picker (prevents OutOfMemory on Xiaomi/Android!)
+  Future<void> _openHotspotSettingsHelper() async {
+    await NativeBridge.openHotspotSettings();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 6),
+        content: Text(
+          Platform.isWindows
+              ? 'Turn ON Windows Mobile Hotspot, connect phones to it, then tap "Start Room on Current Wi-Fi".'
+              : 'Turn ON Mobile Hotspot, connect other devices to it, then return and tap "Start Room on Current Wi-Fi".',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _promptPinForRoom(DiscoveredRoom room) async {
+    final pinInputCtrl = TextEditingController();
+    final enteredPin = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: Text(
+          'Join "${room.hostName}"',
+          style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Enter the 6-digit Room PIN shown on the Host screen:',
+              style: TextStyle(fontSize: 14, height: 1.35),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: pinInputCtrl,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              maxLength: 6,
+              textAlign: TextAlign.center,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 6),
+              decoration: const InputDecoration(hintText: '000000', counterText: ''),
+              onSubmitted: (v) {
+                if (v.trim().length == 6) Navigator.pop(ctx, v.trim());
+              },
+            ),
+            if (Platform.isAndroid) ...[
+              const SizedBox(height: 8),
+              TextButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _scanQrToJoin();
+                },
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                label: const Text('Or Scan QR Code Instead (No Typing)'),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () {
+              final val = pinInputCtrl.text.trim();
+              if (val.length == 6) Navigator.pop(ctx, val);
+            },
+            child: const Text('Join Room'),
+          ),
+        ],
+      ),
+    );
+    pinInputCtrl.dispose();
+
+    if (enteredPin != null && enteredPin.length == 6) {
+      await widget.client.connect(
+        ip: room.ip,
+        port: room.port,
+        credential: enteredPin,
+        authMode: 'pin',
+        maxRetries: 3,
+      );
+    }
+  }
+
   Future<void> _pickMultipleSongs() async {
     if (_isAddingSongs) return;
     setState(() => _isAddingSongs = true);
@@ -164,15 +281,13 @@ class _HomeScreenState extends State<HomeScreen> {
               : f.path.split(Platform.pathSeparator).last;
           String usablePath = f.path;
 
-          // Only stream-copy if Android returned a content:// URI without a direct File path
           if (usablePath.isEmpty ||
               usablePath.startsWith('content://') ||
               !await File(usablePath).exists()) {
             final safeName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
             final copyPath =
                 '${tempDir.path}/picked_${DateTime.now().microsecondsSinceEpoch}_$safeName';
-            final outFile = File(copyPath);
-            final sink = outFile.openWrite();
+            final sink = File(copyPath).openWrite();
             try {
               await sink.addStream(f.openRead());
               await sink.flush();
@@ -182,14 +297,10 @@ class _HomeScreenState extends State<HomeScreen> {
             usablePath = copyPath;
           }
           picked.add(PlaylistTrack(path: usablePath, name: fileName));
-        } catch (_) {
-          // Skip unreadable file safely instead of crashing
-        }
+        } catch (_) {}
       }
 
-      if (picked.isNotEmpty) {
-        await widget.host.addTracksToPlaylist(picked);
-      }
+      if (picked.isNotEmpty) await widget.host.addTracksToPlaylist(picked);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -211,13 +322,13 @@ class _HomeScreenState extends State<HomeScreen> {
       context: context,
       consentKey: 'system_audio_broadcast',
       icon: Icons.cast_connected_rounded,
-      title: 'Broadcast All Device Audio',
+      title: 'Cast Supported Device Audio',
       whatWeNeed: Platform.isWindows
           ? 'Windows WASAPI System Audio Loopback access.'
-          : 'Android Internal Media Capture + Notification access.',
+          : 'Android MediaProjection Capture + Notification access.',
       whyWeNeedIt:
-          'Play YouTube, Spotify, Chrome, or any app in the background while every connected speaker plays in dynamic sync.',
-      whereDataGoes: 'Streams locally over your Wi-Fi/Hotspot only. Never recorded or uploaded.',
+          'Streams supported app audio over encrypted local audio. Note: Android DRM-protected apps may block capture, and OS security cannot delay the Host\'s own speaker.',
+      whereDataGoes: 'Encrypted locally over your Wi-Fi/Hotspot only. Never recorded or uploaded.',
       osPermission: Platform.isAndroid ? Permission.notification : null,
     );
     if (!ok) return;
@@ -234,7 +345,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!Platform.isAndroid) {
       setState(() => showManualEntry = true);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Tap a nearby room or enter Host IP & PIN below.')),
+        const SnackBar(content: Text('Tap a nearby room above or enter Host IP & 6-digit PIN.')),
       );
       return;
     }
@@ -244,10 +355,10 @@ class _HomeScreenState extends State<HomeScreen> {
       consentKey: 'camera_qr_scan',
       icon: Icons.qr_code_scanner_rounded,
       title: 'Camera & Bluetooth Output Detection',
-      whatWeNeed: 'Temporary rear camera access and Bluetooth audio device detection.',
+      whatWeNeed: 'Temporary rear camera access and Bluetooth audio device status.',
       whyWeNeedIt:
-          'Scans the Host QR code 100% offline and detects any Bluetooth soundbar or wearable so sync adjusts automatically.',
-      whereDataGoes: 'Zero photos saved or uploaded. Stays strictly on your local network.',
+          'Scans the Host QR code offline and detects connected Bluetooth speakers for latency calibration.',
+      whereDataGoes: 'No photos saved or uploaded. Stays strictly on your local network.',
       osPermission: Permission.camera,
     );
     if (!ok || !mounted) return;
@@ -259,18 +370,25 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _requestIntercomMic() async {
+  Future<void> _toggleLocalIntercomMic() async {
+    if (widget.client.micGranted || widget.client.micRequested) {
+      await widget.client.releaseMic();
+      return;
+    }
+
     final ok = await TransparentPermissionHelper.requestWithExplanation(
       context: context,
-      consentKey: 'intercom_mic',
+      consentKey: 'intercom_mic_v2',
       icon: Icons.mic_rounded,
-      title: 'Microphone Access for Room Intercom',
-      whatWeNeed: 'Access to your device microphone.',
-      whyWeNeedIt: 'So everyone in the room hears you once the Host approves your mic.',
-      whereDataGoes: 'Streams locally to connected speakers only. Never recorded or uploaded.',
-      osPermission: Permission.microphone,
+      title: 'Enable Live Room Microphone',
+      whatWeNeed: 'Access to this device\'s microphone while you speak.',
+      whyWeNeedIt:
+          'Streams your voice live over encrypted local audio to connected speakers. Stops immediately when you tap Stop or disconnect.',
+      whereDataGoes: 'Encrypted locally to room speakers only. Never recorded, saved, or uploaded.',
+      osPermission: Platform.isAndroid ? Permission.microphone : null,
     );
     if (!ok) return;
+
     widget.client.requestMic();
   }
 
@@ -295,78 +413,115 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // --- CLEAN BOTTOM SHEETS FOR HOST ---
-
   void _openQrInviteSheet() {
-    final host = widget.host;
-    final cs = Theme.of(context).colorScheme;
-    final qrData = QrRoomPayload(
-      hostName: host.roomName,
-      ip: host.localIp,
-      port: HostEngine.wsHttpPort,
-      pin: host.sessionPin,
-      wifiSsid: host.hotspotSsid,
-      wifiPass: host.hotspotPass,
-    ).encode();
-
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (_) => Padding(
-        padding: const EdgeInsets.fromLTRB(24, 6, 24, 28),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(host.roomName, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 6),
-            Text(
-              'Scan with ChorusHere or any phone camera to join offline',
-              style: TextStyle(fontSize: 13, color: cs.onSurface.withValues(alpha: 0.7)),
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final host = widget.host;
+          final cs = Theme.of(ctx).colorScheme;
+          final qrData = QrRoomPayload(
+            roomId: host.roomId,
+            hostName: host.roomName,
+            ip: host.localIp,
+            port: HostEngine.wsHttpPort,
+            secret: host.qrSecret,
+            wifiSsid: host.hotspotSsid,
+            wifiPass: host.hotspotPass,
+          ).encode();
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(24, 6, 24, 28),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(host.roomName, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 4),
+                Text(
+                  'Scan QR for instant encrypted join, or share the 6-digit PIN below',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: cs.onSurface.withValues(alpha: 0.7)),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: cs.outline),
+                  ),
+                  child: QrImageView(data: qrData, size: 200),
+                ),
+                const SizedBox(height: 16),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    '6-Digit PIN:  ${host.manualPin}',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 2.5,
+                      color: cs.primary,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Host IP: ${host.localIp}  •  Room ID: ${host.roomId}',
+                  style: TextStyle(fontSize: 13, color: cs.onSurface.withValues(alpha: 0.72)),
+                ),
+                if (host.hasOfflineHotspot) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'Hotspot Wi-Fi: ${host.hotspotSsid}  (Pass: ${host.hotspotPass})',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.secondary),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Ask Host Before Admitting PIN Guests',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'Recommended on shared Wi-Fi (QR guests still join immediately)',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  value: host.requireHostApprovalForPin,
+                  onChanged: (v) {
+                    host.setRequireHostApproval(v);
+                    setSheetState(() {});
+                  },
+                ),
+                if (host.detectedLanIps.length > 1) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: host.detectedLanIps
+                        .map(
+                          (ip) => ChoiceChip(
+                            label: Text(ip),
+                            selected: host.localIp == ip,
+                            onSelected: (_) {
+                              host.selectLanIp(ip);
+                              setSheetState(() {});
+                            },
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(height: 18),
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: cs.outline),
-              ),
-              child: QrImageView(data: qrData, size: 210),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'PIN: ${host.sessionPin}   •   IP: ${host.localIp}',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: cs.primary),
-            ),
-            if (host.hasOfflineHotspot) ...[
-              const SizedBox(height: 6),
-              Text(
-                'Auto Wi-Fi: ${host.hotspotSsid}  (Pass: ${host.hotspotPass})',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.secondary),
-              ),
-            ],
-            if (host.detectedLanIps.length > 1) ...[
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                children: host.detectedLanIps
-                    .map(
-                      (ip) => ChoiceChip(
-                        label: Text(ip),
-                        selected: host.localIp == ip,
-                        onSelected: (_) {
-                          host.selectLanIp(ip);
-                          Navigator.pop(context);
-                          _openQrInviteSheet();
-                        },
-                      ),
-                    )
-                    .toList(),
-              ),
-            ],
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -411,9 +566,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(height: 12),
                   Expanded(
                     child: host.playlist.isEmpty
-                        ? const Center(
-                            child: Text('No songs yet. Tap "Add Songs" to pick 1 or many tracks.'),
-                          )
+                        ? const Center(child: Text('No songs yet. Tap "Add Songs" to pick tracks.'))
                         : ListView.builder(
                             controller: scrollCtrl,
                             itemCount: host.playlist.length,
@@ -421,9 +574,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               final item = host.playlist[idx];
                               final active = idx == host.currentTrackIndex;
                               return ListTile(
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                                 tileColor: active ? cs.primary.withValues(alpha: 0.12) : null,
                                 leading: Icon(
                                   active ? Icons.equalizer_rounded : Icons.music_note_rounded,
@@ -433,9 +584,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   item.name,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                                  ),
+                                  style: TextStyle(fontWeight: active ? FontWeight.w700 : FontWeight.w500),
                                 ),
                                 trailing: IconButton(
                                   icon: const Icon(Icons.close_rounded, size: 18),
@@ -513,7 +662,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('Individual Volume', style: TextStyle(fontWeight: FontWeight.w600)),
+                    const Text('Individual Playback Volume', style: TextStyle(fontWeight: FontWeight.w600)),
                     Text('${(livePeer.hostVolume * 100).round()}%'),
                   ],
                 ),
@@ -557,16 +706,38 @@ class _HomeScreenState extends State<HomeScreen> {
                 const SizedBox(height: 14),
                 Row(
                   children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: () {
-                          host.setMicPermission(livePeer.id, !livePeer.micAllowed);
-                          setSheetState(() {});
-                        },
-                        icon: Icon(livePeer.micAllowed ? Icons.mic_off_rounded : Icons.mic_rounded),
-                        label: Text(livePeer.micAllowed ? 'Mute Mic' : 'Allow Mic'),
+                    if (isSelf)
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            await widget.client.saveCurrentOutputTrim();
+                            if (ctx.mounted) {
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                SnackBar(content: Text('Saved sync offset for ${livePeer.outputName}')),
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.bookmark_added_outlined),
+                          label: const Text('Save Sync Trim'),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: livePeer.micAllowed || livePeer.micRequested
+                              ? () async {
+                                  await host.setMicPermission(livePeer.id, !livePeer.micAllowed);
+                                  if (ctx.mounted) setSheetState(() {});
+                                }
+                              : null,
+                          icon: Icon(livePeer.micAllowed ? Icons.mic_off_rounded : Icons.mic_rounded),
+                          label: Text(
+                            livePeer.micAllowed
+                                ? 'Mute Mic'
+                                : (livePeer.micRequested ? 'Allow Mic' : 'Guest Must Request'),
+                          ),
+                        ),
                       ),
-                    ),
                     if (!isSelf) ...[
                       const SizedBox(width: 10),
                       Expanded(
@@ -600,11 +771,100 @@ class _HomeScreenState extends State<HomeScreen> {
     final easy = widget.prefs.easyMode;
     final activeError = widget.host.lastError ?? widget.client.lastError;
     final hostNotif = widget.host.latestNotification;
+    final statusNotice = _isPairingWifi
+        ? 'Connecting to Host Hotspot Wi-Fi — tap Connect if Android asks...'
+        : widget.client.statusNotice;
+    final c = widget.client;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
       children: [
         _buildStatusBanner(cs, easy),
+
+        if (c.micGranted) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.redAccent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.redAccent, width: 1.5),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.mic_rounded, color: Colors.redAccent),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'MICROPHONE IS LIVE — Room speakers can hear you now',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.redAccent,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  ),
+                  onPressed: c.releaseMic,
+                  child: const Text('Stop Mic'),
+                ),
+              ],
+            ),
+          ),
+        ] else if (c.isSomeoneSpeaking && (c.activeSpeakerName ?? '').isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: cs.secondary.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: cs.secondary.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.record_voice_over_rounded, color: cs.secondary, size: 19),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Live Intercom: ${c.activeSpeakerName} is speaking',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        if (statusNotice != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: cs.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: cs.primary.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2.2, color: cs.primary),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    statusNotice,
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (!_isPairingWifi)
+                  TextButton(onPressed: widget.client.disconnect, child: const Text('Cancel')),
+              ],
+            ),
+          ),
+        ],
         if (hostNotif != null) ...[
           const SizedBox(height: 10),
           Container(
@@ -619,10 +879,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 Icon(Icons.notifications_active_rounded, color: cs.primary, size: 19),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    hostNotif,
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                  ),
+                  child: Text(hostNotif, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 ),
               ],
             ),
@@ -637,11 +894,23 @@ class _HomeScreenState extends State<HomeScreen> {
               borderRadius: BorderRadius.circular(14),
               border: Border.all(color: Colors.redAccent.withValues(alpha: 0.4)),
             ),
-            child: Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(Icons.error_outline_rounded, color: Colors.redAccent),
-                const SizedBox(width: 10),
-                Expanded(child: Text(activeError, style: const TextStyle(fontSize: 13))),
+                Row(
+                  children: [
+                    const Icon(Icons.error_outline_rounded, color: Colors.redAccent),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(activeError, style: const TextStyle(fontSize: 13))),
+                  ],
+                ),
+                if (widget.host.lastHotspotNeedsLocation && Platform.isAndroid) ...[
+                  const SizedBox(height: 8),
+                  FilledButton.tonal(
+                    onPressed: NativeBridge.openLocationSettings,
+                    child: const Text('Turn ON Location (GPS)'),
+                  ),
+                ],
               ],
             ),
           ),
@@ -683,19 +952,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildStatusBanner(ColorScheme cs, bool easy) {
     final connected = widget.client.isConnected;
+    final encrypted = widget.client.isEncryptedSession;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       decoration: BoxDecoration(
         color: connected ? cs.secondary.withValues(alpha: 0.14) : cs.surface,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: connected ? cs.secondary.withValues(alpha: 0.4) : cs.outline,
-        ),
+        border: Border.all(color: connected ? cs.secondary.withValues(alpha: 0.4) : cs.outline),
       ),
       child: Row(
         children: [
           Icon(
-            connected ? Icons.check_circle_rounded : Icons.wifi_tethering_rounded,
+            encrypted ? Icons.verified_user_rounded : Icons.wifi_tethering_rounded,
             color: connected ? cs.secondary : cs.primary,
           ),
           const SizedBox(width: 12),
@@ -704,15 +972,13 @@ class _HomeScreenState extends State<HomeScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  connected
-                      ? widget.client.connectedRoomName
-                      : '100% Offline Auto-Sync Ready',
+                  connected ? '${widget.client.connectedRoomName} • Encrypted' : 'Local Encrypted Sync Ready',
                   style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
                 ),
                 Text(
                   connected
-                      ? '${widget.client.peers.length} synced • ${widget.client.lastRttMs}ms ping • Sync Target ${widget.client.roomMaxLatencyMs}ms'
-                      : 'No internet needed — Wi-Fi Lock stays connected',
+                      ? '${widget.client.peers.length} device(s) • ${widget.client.lastRttMs}ms ping • Target ${widget.client.roomMaxLatencyMs}ms'
+                      : 'Works over local Wi-Fi or Hotspot with no cloud servers',
                   style: TextStyle(fontSize: 12.5, color: cs.onSurface.withValues(alpha: 0.68)),
                 ),
               ],
@@ -751,11 +1017,7 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              icon,
-              size: 19,
-              color: active ? cs.onPrimary : cs.onSurface.withValues(alpha: 0.7),
-            ),
+            Icon(icon, size: 19, color: active ? cs.onPrimary : cs.onSurface.withValues(alpha: 0.7)),
             const SizedBox(width: 8),
             Flexible(
               child: Text(
@@ -773,12 +1035,13 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// SIMPLIFIED, EXECUTIVE HOST CONSOLE (All Controls, Zero Clutter)
   Widget _buildCleanHostConsole(ColorScheme cs, bool easy) {
     final host = widget.host;
     final c = widget.client;
     final maxMs = c.trackDuration.inMilliseconds;
     final curMs = c.trackPosition.inMilliseconds.clamp(0, maxMs > 0 ? maxMs : 1);
+    final pendingList = host.pendingRequests;
+    final micRequests = host.micRequestingPeers;
 
     if (!host.isRunning) {
       return Card(
@@ -787,15 +1050,9 @@ class _HomeScreenState extends State<HomeScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Start a Synchronized Room',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-              ),
+              const Text('Start a Synchronized Room', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
               const SizedBox(height: 12),
-              TextField(
-                controller: _roomCtrl,
-                decoration: const InputDecoration(labelText: 'Room Name'),
-              ),
+              TextField(controller: _roomCtrl, decoration: const InputDecoration(labelText: 'Room Name')),
               const SizedBox(height: 14),
               ElevatedButton.icon(
                 onPressed: () => _startHostRoom(createOfflineHotspot: false),
@@ -807,9 +1064,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 OutlinedButton.icon(
                   onPressed: () => _startHostRoom(createOfflineHotspot: true),
                   icon: const Icon(Icons.wifi_tethering_rounded),
-                  label: const Text('Create 1-Tap Offline Room Hotspot'),
+                  label: const Text('Create 1-Tap Local Hotspot Room'),
                 ),
               ],
+              const SizedBox(height: 8),
+              TextButton.icon(
+                onPressed: _openHotspotSettingsHelper,
+                icon: const Icon(Icons.settings_input_antenna_rounded, size: 18),
+                label: Text(
+                  Platform.isWindows
+                      ? 'Open Windows Mobile Hotspot Settings'
+                      : 'No Wi-Fi? Open Phone Hotspot Settings',
+                ),
+              ),
             ],
           ),
         ),
@@ -819,14 +1086,107 @@ class _HomeScreenState extends State<HomeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. Clean Room Action Bar (QR Invite + Queue)
+        if (pendingList.isNotEmpty) ...[
+          Card(
+            color: cs.primary.withValues(alpha: 0.14),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.person_add_alt_1_rounded, color: cs.primary),
+                      const SizedBox(width: 8),
+                      Text(
+                        'Waiting for Your Approval (${pendingList.length})',
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ...pendingList.map(
+                    (req) => Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(req.name, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
+                                Text(
+                                  '${req.platform} • ${req.remoteIp}',
+                                  style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.7)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          OutlinedButton(onPressed: () => host.rejectPendingPeer(req.id), child: const Text('Decline')),
+                          const SizedBox(width: 8),
+                          FilledButton(onPressed: () => host.admitPendingPeer(req.id), child: const Text('Admit')),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+
+        if (micRequests.isNotEmpty) ...[
+          Card(
+            color: cs.secondary.withValues(alpha: 0.14),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.mic_rounded, color: cs.secondary),
+                      const SizedBox(width: 8),
+                      const Text('Microphone Request', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ...micRequests.map(
+                    (peer) => Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text('${peer.name} wants to speak', style: const TextStyle(fontWeight: FontWeight.w700)),
+                          ),
+                          OutlinedButton(
+                            onPressed: () => host.setMicPermission(peer.id, false),
+                            child: const Text('Decline'),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: () => host.setMicPermission(peer.id, true),
+                            child: const Text('Allow Mic'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+
         Row(
           children: [
             Expanded(
               child: FilledButton.tonalIcon(
                 onPressed: _openQrInviteSheet,
                 icon: const Icon(Icons.qr_code_2_rounded),
-                label: Text('QR / PIN (${host.sessionPin})'),
+                label: Text('QR / PIN (${host.manualPin})'),
               ),
             ),
             const SizedBox(width: 10),
@@ -841,7 +1201,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         const SizedBox(height: 14),
 
-        // 2. Focused Master Audio Deck
         Card(
           child: Padding(
             padding: const EdgeInsets.all(18),
@@ -851,17 +1210,13 @@ class _HomeScreenState extends State<HomeScreen> {
                 Row(
                   children: [
                     Icon(
-                      host.isLiveSystemBroadcast
-                          ? Icons.sensors_rounded
-                          : Icons.music_note_rounded,
+                      host.isLiveSystemBroadcast ? Icons.sensors_rounded : Icons.music_note_rounded,
                       color: cs.primary,
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        _isAddingSongs
-                            ? 'Importing songs safely...'
-                            : host.currentTrackName,
+                        _isAddingSongs ? 'Importing songs safely...' : host.currentTrackName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
@@ -874,6 +1229,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ],
                 ),
+                if (host.isLiveSystemBroadcast) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'All receivers dynamically sync to ${host.maxRoomLatencyMs}ms. Tip: Lower Host speaker volume if echoing against wireless speakers (OS cannot delay local app playback).',
+                    style: TextStyle(fontSize: 11.5, color: cs.onSurface.withValues(alpha: 0.7)),
+                  ),
+                ],
                 if (maxMs > 0 && !host.isLiveSystemBroadcast) ...[
                   Slider(
                     min: 0,
@@ -890,48 +1252,33 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ],
                 const SizedBox(height: 12),
-
-                // Primary Transport Controls (Prev / Play-Pause / Next / STOP ALL)
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
                     IconButton.filledTonal(
-                      onPressed: host.playlist.length > 1
-                          ? () => host.previousTrack(autoPlay: true)
-                          : null,
+                      onPressed: host.playlist.length > 1 ? () => host.previousTrack(autoPlay: true) : null,
                       icon: const Icon(Icons.skip_previous_rounded),
                     ),
                     FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                      ),
+                      style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14)),
                       onPressed: host.currentTrackPath == null
                           ? _pickMultipleSongs
-                          : () => host.isPlaying
-                              ? host.broadcastPause()
-                              : host.broadcastPlay(),
+                          : () => host.isPlaying ? host.broadcastPause() : host.broadcastPlay(),
                       icon: Icon(
                         host.currentTrackPath == null
                             ? Icons.add_rounded
                             : (host.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded),
                       ),
                       label: Text(
-                        host.currentTrackPath == null
-                            ? 'Add Music'
-                            : (host.isPlaying ? 'Pause' : 'Play All'),
+                        host.currentTrackPath == null ? 'Add Music' : (host.isPlaying ? 'Pause' : 'Play All'),
                       ),
                     ),
                     IconButton.filledTonal(
-                      onPressed: host.playlist.length > 1
-                          ? () => host.nextTrack(autoPlay: true)
-                          : null,
+                      onPressed: host.playlist.length > 1 ? () => host.nextTrack(autoPlay: true) : null,
                       icon: const Icon(Icons.skip_next_rounded),
                     ),
                     IconButton.filled(
-                      style: IconButton.styleFrom(
-                        backgroundColor: Colors.redAccent,
-                        foregroundColor: Colors.white,
-                      ),
+                      style: IconButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
                       tooltip: 'STOP ALL DEVICES',
                       onPressed: host.broadcastStopAll,
                       icon: const Icon(Icons.stop_rounded),
@@ -939,32 +1286,40 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
                 const SizedBox(height: 14),
-
-                // Background Any-App Broadcast Toggle
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor:
-                        host.isLiveSystemBroadcast ? Colors.redAccent : cs.secondary,
-                    side: BorderSide(
-                      color: host.isLiveSystemBroadcast ? Colors.redAccent : cs.secondary,
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: host.isLiveSystemBroadcast ? Colors.redAccent : cs.secondary,
+                          side: BorderSide(color: host.isLiveSystemBroadcast ? Colors.redAccent : cs.secondary),
+                        ),
+                        onPressed: _toggleLiveSystemBroadcast,
+                        icon: Icon(
+                          host.isLiveSystemBroadcast ? Icons.stop_circle_rounded : Icons.cast_connected_rounded,
+                          size: 18,
+                        ),
+                        label: Text(
+                          host.isLiveSystemBroadcast ? 'Stop Cast' : 'Cast Audio',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ),
-                  ),
-                  onPressed: _toggleLiveSystemBroadcast,
-                  icon: Icon(
-                    host.isLiveSystemBroadcast
-                        ? Icons.stop_circle_rounded
-                        : Icons.cast_connected_rounded,
-                  ),
-                  label: Text(
-                    host.isLiveSystemBroadcast
-                        ? 'Stop Live Any-App Broadcast'
-                        : 'Broadcast Any App (YouTube, Spotify, Browser)',
-                  ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: c.micGranted ? Colors.redAccent : cs.primary,
+                          side: BorderSide(color: c.micGranted ? Colors.redAccent : cs.primary),
+                        ),
+                        onPressed: _toggleLocalIntercomMic,
+                        icon: Icon(c.micGranted ? Icons.mic_off_rounded : Icons.mic_rounded, size: 18),
+                        label: Text(c.micGranted ? 'Stop Mic' : 'Host Mic', overflow: TextOverflow.ellipsis),
+                      ),
+                    ),
+                  ],
                 ),
-
                 const Divider(height: 26),
-
-                // Unified Master Volume (Syncs real speaker volume across ALL connected devices!)
                 Row(
                   children: [
                     IconButton(
@@ -982,10 +1337,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             'Master Room Volume (${(host.masterVolume * 100).round()}%)',
                             style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
                           ),
-                          Slider(
-                            value: host.masterVolume,
-                            onChanged: host.setMasterVolume,
-                          ),
+                          Slider(value: host.masterVolume, onChanged: host.setMasterVolume),
                         ],
                       ),
                     ),
@@ -997,7 +1349,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         const SizedBox(height: 14),
 
-        // 3. Clean Compact Device List (Tap any device for full individual controls!)
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -1007,13 +1358,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'Connected Devices (${host.peers.length})',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                    ),
-                    Text(
-                      'Tap device to tune',
-                      style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.6)),
+                    Text('Connected Devices (${host.peers.length})', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                    ActionChip(
+                      avatar: const Icon(Icons.graphic_eq_rounded, size: 16),
+                      label: const Text('Test Sync Click', style: TextStyle(fontSize: 12)),
+                      onPressed: host.broadcastSyncClick,
                     ),
                   ],
                 ),
@@ -1026,12 +1375,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       backgroundColor: cs.primary.withValues(alpha: 0.14),
                       child: Icon(_outputIcon(peer.outputType), color: cs.primary, size: 20),
                     ),
-                    title: Text(
-                      '${peer.name}${isSelf ? " (Host)" : ""}',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
+                    title: Text('${peer.name}${isSelf ? " (Host)" : ""}', style: const TextStyle(fontWeight: FontWeight.w700)),
                     subtitle: Text(
-                      '${peer.outputName} • +${peer.totalLatencyMs}ms${peer.micRequested ? " • Mic Request!" : ""}',
+                      '${peer.outputName} • +${peer.totalLatencyMs}ms${peer.micAllowed ? " • LIVE MIC" : (peer.micRequested ? " • Mic Request" : "")}',
                       style: const TextStyle(fontSize: 12),
                     ),
                     trailing: Row(
@@ -1039,9 +1385,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       children: [
                         IconButton(
                           icon: Icon(
-                            peer.hostMuted
-                                ? Icons.volume_off_rounded
-                                : Icons.volume_up_rounded,
+                            peer.hostMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
                             color: peer.hostMuted ? Colors.redAccent : cs.secondary,
                             size: 20,
                           ),
@@ -1061,7 +1405,6 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// CLEAN GUEST SPEAKER CONSOLE
   Widget _buildGuestConsole(ColorScheme cs, bool easy) {
     final rooms = widget.client.nearbyRooms.values.toList();
     final c = widget.client;
@@ -1076,7 +1419,7 @@ class _HomeScreenState extends State<HomeScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  easy ? 'Tap a Room to Start Listening' : 'Nearby Rooms (1-Tap Offline Join)',
+                  easy ? 'Tap a Room to Start Listening' : 'Nearby Rooms (Encrypted Join)',
                   style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 12),
@@ -1088,7 +1431,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       borderRadius: BorderRadius.circular(14),
                     ),
                     child: const Text(
-                      'Looking for nearby rooms...\nScan the Host QR code below to auto-connect Wi-Fi and sync in one tap.',
+                      'Looking for nearby rooms...\nTap "Scan Host QR Code" below for instant connection without typing.',
                       style: TextStyle(height: 1.4),
                     ),
                   )
@@ -1097,25 +1440,18 @@ class _HomeScreenState extends State<HomeScreen> {
                     (room) => Padding(
                       padding: const EdgeInsets.only(bottom: 10),
                       child: ElevatedButton(
-                        onPressed: () => c.connect(
-                          ip: room.ip,
-                          port: room.port,
-                          pin: room.pin,
-                        ),
+                        onPressed: () => _promptPinForRoom(room),
                         child: Row(
                           children: [
-                            const Icon(Icons.speaker_rounded),
+                            const Icon(Icons.lock_outline_rounded),
                             const SizedBox(width: 12),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
+                                  Text(room.hostName, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
                                   Text(
-                                    room.hostName,
-                                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-                                  ),
-                                  Text(
-                                    '${room.peerCount} synced • Tap to Join',
+                                    '${room.peerCount}/${room.maxPeers} speakers • Tap & Enter 6-Digit PIN',
                                     style: const TextStyle(fontSize: 12),
                                   ),
                                 ],
@@ -1131,13 +1467,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 OutlinedButton.icon(
                   onPressed: _scanQrToJoin,
                   icon: const Icon(Icons.qr_code_scanner_rounded),
-                  label: const Text('Scan Host QR (Auto Wi-Fi + Sync)'),
+                  label: const Text('Scan Host QR Code (Fastest — No PIN Needed)'),
                 ),
                 TextButton(
                   onPressed: () => setState(() => showManualEntry = !showManualEntry),
-                  child: Text(
-                    showManualEntry ? 'Hide Manual Entry' : 'Connect Using IP & PIN Manually',
-                  ),
+                  child: Text(showManualEntry ? 'Hide Manual Entry' : 'Enter Host IP & 6-Digit PIN Manually'),
                 ),
                 if (showManualEntry) ...[
                   const SizedBox(height: 8),
@@ -1145,16 +1479,16 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       Expanded(
                         flex: 2,
-                        child: TextField(
-                          controller: _ipCtrl,
-                          decoration: const InputDecoration(labelText: 'Host IP'),
-                        ),
+                        child: TextField(controller: _ipCtrl, decoration: const InputDecoration(labelText: 'Host IP (192.168.x.x)')),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: TextField(
                           controller: _pinCtrl,
-                          decoration: const InputDecoration(labelText: 'PIN'),
+                          keyboardType: TextInputType.number,
+                          maxLength: 6,
+                          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                          decoration: const InputDecoration(labelText: '6-Digit PIN', counterText: ''),
                         ),
                       ),
                     ],
@@ -1164,9 +1498,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPressed: () => c.connect(
                       ip: _ipCtrl.text.trim(),
                       port: HostEngine.wsHttpPort,
-                      pin: _pinCtrl.text.trim(),
+                      credential: _pinCtrl.text.trim(),
+                      authMode: 'pin',
+                      maxRetries: 3,
                     ),
-                    child: const Text('Connect Now'),
+                    child: const Text('Connect Securely'),
                   ),
                 ],
               ],
@@ -1174,8 +1510,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         const SizedBox(height: 14),
-
-        // Guest Now Playing + Hardware Volume Sync Consent
         Card(
           child: Padding(
             padding: const EdgeInsets.all(18),
@@ -1185,9 +1519,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 Row(
                   children: [
                     Icon(
-                      c.isLiveBroadcastReceiving
-                          ? Icons.sensors_rounded
-                          : Icons.music_note_rounded,
+                      c.isLiveBroadcastReceiving ? Icons.sensors_rounded : Icons.music_note_rounded,
                       color: cs.primary,
                     ),
                     const SizedBox(width: 10),
@@ -1202,18 +1534,36 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
                 const SizedBox(height: 6),
-                Text(
-                  'Output: ${c.mixer.detectedOutputLabel}',
-                  style: TextStyle(fontSize: 12, color: cs.secondary, fontWeight: FontWeight.w600),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Output: ${c.mixer.detectedOutputLabel}',
+                        style: TextStyle(fontSize: 12, color: cs.secondary, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (c.isConnected)
+                      TextButton(
+                        onPressed: () async {
+                          await c.saveCurrentOutputTrim();
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Saved sync offset for ${c.mixer.outputName}')),
+                            );
+                          }
+                        },
+                        child: Text(
+                          c.hasSavedCalibration ? 'Update Sync Save' : 'Save Sync Trim',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text(
-                    'Allow Host to Sync Speaker Volume',
-                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
-                  ),
+                  title: const Text('Sync OS Media Volume with Host', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
                   subtitle: const Text(
-                    'Matches this device\'s physical volume to the Host (safe 85% cap)',
+                    'Adjusts Android/Windows media volume when Host moves Master Volume (optional 85% software cap)',
                     style: TextStyle(fontSize: 12),
                   ),
                   value: c.syncHardwareVolume,
@@ -1223,23 +1573,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 const Divider(height: 18),
                 if (c.micGranted)
                   ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.redAccent,
-                      foregroundColor: Colors.white,
-                    ),
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
                     onPressed: c.releaseMic,
                     icon: const Icon(Icons.mic_off_rounded),
-                    label: const Text('You Are Live — Tap to Stop Speaking'),
+                    label: const Text('Microphone Live — Tap to Stop Speaking'),
                   )
                 else
                   OutlinedButton.icon(
-                    onPressed:
-                        c.isConnected && !c.micRequested ? _requestIntercomMic : null,
+                    onPressed: c.isConnected ? _toggleLocalIntercomMic : null,
                     icon: const Icon(Icons.mic_rounded),
                     label: Text(
-                      c.micRequested
-                          ? 'Waiting for Host Approval...'
-                          : 'Ask Host Permission to Speak',
+                      c.micRequested ? 'Waiting for Host Approval (Tap to Cancel)' : 'Ask Host Permission to Speak',
                     ),
                   ),
               ],

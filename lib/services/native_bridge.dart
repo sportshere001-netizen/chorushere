@@ -2,7 +2,32 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart';
 
-typedef HotspotMap = Map<String, String>;
+class HotspotStartResult {
+  final bool ok;
+  final String ssid;
+  final String pass;
+  final String apIp;
+  final bool needsLocationService;
+  final bool needsWifiOn;
+  final String? error;
+
+  const HotspotStartResult({
+    required this.ok,
+    this.ssid = '',
+    this.pass = '',
+    this.apIp = '',
+    this.needsLocationService = false,
+    this.needsWifiOn = false,
+    this.error,
+  });
+}
+
+class WifiConnectResult {
+  final bool ok;
+  final String? error;
+
+  const WifiConnectResult({required this.ok, this.error});
+}
 
 class NativeAudioOutputInfo {
   final String name;
@@ -38,6 +63,8 @@ class NativeBridge {
       StreamController<String>.broadcast();
   static final StreamController<NativeAudioOutputInfo> _audioOutputController =
       StreamController<NativeAudioOutputInfo>.broadcast();
+  static final StreamController<String> _networkEventController =
+      StreamController<String>.broadcast();
 
   static StreamSubscription<dynamic>? _androidAudioSub;
   static bool _initialized = false;
@@ -46,6 +73,7 @@ class NativeBridge {
   static Stream<String> get deepLinkStream => _deepLinkController.stream;
   static Stream<NativeAudioOutputInfo> get audioOutputStream =>
       _audioOutputController.stream;
+  static Stream<String> get networkEventStream => _networkEventController.stream;
 
   static void init() {
     if (_initialized) return;
@@ -65,6 +93,8 @@ class NativeBridge {
           _audioOutputController.add(
             NativeAudioOutputInfo.fromMap(call.arguments as Map<dynamic, dynamic>),
           );
+        } else if (call.method == 'onNetworkChanged' && call.arguments is String) {
+          _networkEventController.add(call.arguments as String);
         }
       });
     }
@@ -91,23 +121,76 @@ class NativeBridge {
   static Future<bool> bindWifiNetwork() async {
     if (!Platform.isAndroid) return true;
     try {
-      return await _androidMethod.invokeMethod<bool>('bindWifiNetwork') == true;
+      return await _androidMethod
+              .invokeMethod<bool>('bindWifiNetwork')
+              .timeout(const Duration(seconds: 2)) ==
+          true;
     } catch (_) {
       return false;
     }
   }
 
-  static Future<HotspotMap?> startLocalHotspot() async {
-    if (!Platform.isAndroid) return null;
+  static Future<void> unbindWifiNetwork() async {
+    if (!Platform.isAndroid) return;
     try {
-      final dynamic res = await _androidMethod.invokeMethod<dynamic>('startLocalHotspot');
-      if (res is! Map) return null;
-      return {
-        'ssid': (res['ssid'] ?? '').toString(),
-        'pass': (res['pass'] ?? '').toString(),
-      };
+      await _androidMethod
+          .invokeMethod<void>('unbindWifiNetwork')
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
+
+  static Future<void> releaseHotspotClientWifi() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidMethod
+          .invokeMethod<void>('releaseHotspotClientWifi')
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
+
+  static Future<String> getHotspotApIp() async {
+    if (!Platform.isAndroid) return '';
+    try {
+      return await _androidMethod
+              .invokeMethod<String>('getHotspotApIp')
+              .timeout(const Duration(seconds: 2)) ??
+          '';
     } catch (_) {
-      return null;
+      return '';
+    }
+  }
+
+  static Future<HotspotStartResult> startLocalHotspotDetailed() async {
+    if (!Platform.isAndroid) {
+      return const HotspotStartResult(
+        ok: false,
+        error: 'Windows uses its built-in Mobile Hotspot toggle. Tap "Open Windows Mobile Hotspot Settings".',
+      );
+    }
+    try {
+      final dynamic res = await _androidMethod
+          .invokeMethod<dynamic>('startLocalHotspot')
+          .timeout(const Duration(seconds: 10));
+      if (res is Map) {
+        return HotspotStartResult(
+          ok: res['ok'] == true,
+          ssid: (res['ssid'] ?? '').toString(),
+          pass: (res['pass'] ?? '').toString(),
+          apIp: (res['apIp'] ?? '').toString(),
+          needsLocationService: res['needsLocationService'] == true,
+          needsWifiOn: res['needsWifiOn'] == true,
+          error: res['error']?.toString(),
+        );
+      }
+      return const HotspotStartResult(
+        ok: false,
+        error: 'Could not start in-app hotspot. Tap "Open Phone Hotspot Settings" instead.',
+      );
+    } catch (e) {
+      return HotspotStartResult(
+        ok: false,
+        error: 'Hotspot timed out or blocked by OS ($e). Tap "Open Phone Hotspot Settings" instead.',
+      );
     }
   }
 
@@ -118,16 +201,40 @@ class NativeBridge {
     } catch (_) {}
   }
 
-  static Future<bool> connectToWifi(String ssid, String pass) async {
-    if (!Platform.isAndroid || ssid.isEmpty) return false;
+  static Future<void> openHotspotSettings() async {
     try {
-      return await _androidMethod.invokeMethod<bool>(
-            'connectToWifi',
-            {'ssid': ssid, 'pass': pass},
-          ) ==
-          true;
-    } catch (_) {
-      return false;
+      if (Platform.isAndroid) {
+        await _androidMethod.invokeMethod<void>('openHotspotSettings');
+      } else if (Platform.isWindows) {
+        await Process.run('cmd', ['/c', 'start', 'ms-settings:network-mobilehotspot']);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> openLocationSettings() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _androidMethod.invokeMethod<void>('openLocationSettings');
+    } catch (_) {}
+  }
+
+  static Future<WifiConnectResult> connectToWifiDetailed(String ssid, String pass) async {
+    if (!Platform.isAndroid || ssid.isEmpty) {
+      return const WifiConnectResult(ok: false, error: 'Invalid Wi-Fi SSID.');
+    }
+    try {
+      final dynamic res = await _androidMethod
+          .invokeMethod<dynamic>('connectToWifi', {'ssid': ssid, 'pass': pass})
+          .timeout(const Duration(seconds: 28));
+      if (res is Map) {
+        return WifiConnectResult(
+          ok: res['ok'] == true,
+          error: res['error']?.toString(),
+        );
+      }
+      return WifiConnectResult(ok: res == true);
+    } catch (e) {
+      return WifiConnectResult(ok: false, error: 'Wi-Fi join timed out ($e).');
     }
   }
 
@@ -142,7 +249,6 @@ class NativeBridge {
     }
   }
 
-  /// Synchronizes real OS hardware media volume across Android phones & Windows laptops.
   static Future<void> setSystemVolume(double normalized) async {
     final double clamped = normalized.clamp(0.0, 1.0);
     try {
